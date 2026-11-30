@@ -221,6 +221,10 @@ CREATE TABLE IF NOT EXISTS notification_queue (
         ALTER TABLE products
         ADD COLUMN IF NOT EXISTS availability_updated_at TIMESTAMP
     """)
+    cursor.execute("""
+        ALTER TABLE users
+        ADD COLUMN IF NOT EXISTS blocked_at TIMESTAMP
+    """)
 
     conn.commit()
     conn.close()
@@ -368,6 +372,7 @@ def enqueue_notification(
     is_prime=None
 ):
     ensure_notification_queue_table()
+    ensure_user_blocked_column()
 
     conn = get_connection()
     cursor = conn.cursor()
@@ -395,6 +400,9 @@ def enqueue_notification(
               AND COALESCE(new_price, -1) = COALESCE(%s, -1)
               AND COALESCE(is_prime, FALSE) = COALESCE(%s, FALSE)
         )
+        AND NOT EXISTS (
+            SELECT 1 FROM users WHERE id = %s AND blocked_at IS NOT NULL
+        )
         RETURNING id
     """, (
         user_id,
@@ -407,7 +415,8 @@ def enqueue_notification(
         user_id,
         product_id,
         new_price,
-        is_prime
+        is_prime,
+        user_id,
     ))
 
     row = cursor.fetchone()
@@ -419,6 +428,7 @@ def enqueue_notification(
 
 def enqueue_coupon_notifications_bulk(user_ids, message):
     ensure_notification_queue_table()
+    ensure_user_blocked_column()
 
     clean_user_ids = []
     for user_id in user_ids:
@@ -455,6 +465,9 @@ def enqueue_coupon_notifications_bulk(user_ids, message):
                 CURRENT_TIMESTAMP,
                 CURRENT_TIMESTAMP
             FROM input_users
+            JOIN users blocked_check
+              ON blocked_check.id = input_users.user_id
+             AND blocked_check.blocked_at IS NULL
             WHERE NOT EXISTS (
                 SELECT 1
                 FROM notification_queue queue
@@ -1792,18 +1805,91 @@ def save_price(product_id, price=None, public_price=None, prime_price=None):
 
 
 def save_user(telegram_id, username):
+    ensure_user_blocked_column()
+
     conn = get_connection()
     cursor = conn.cursor()
 
+    # Se a pessoa está falando com o bot, ela não o bloqueia (mais).
     cursor.execute("""
         INSERT INTO users (
             telegram_id,
             username
         )
         VALUES (%s, %s)
-        ON CONFLICT (telegram_id) DO NOTHING
+        ON CONFLICT (telegram_id) DO UPDATE
+        SET blocked_at = NULL
+        WHERE users.blocked_at IS NOT NULL
     """, (str(telegram_id), username))
 
+    conn.commit()
+    conn.close()
+
+
+# =========================
+# USUÁRIOS QUE BLOQUEARAM O BOT
+# =========================
+
+_user_blocked_column_ready = False
+
+
+def ensure_user_blocked_column():
+    """Cria users.blocked_at (uma vez por processo)."""
+    global _user_blocked_column_ready
+    if _user_blocked_column_ready:
+        return
+
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        ALTER TABLE users
+        ADD COLUMN IF NOT EXISTS blocked_at TIMESTAMP
+    """)
+    conn.commit()
+    conn.close()
+    _user_blocked_column_ready = True
+
+
+def mark_user_blocked(user_id):
+    """Marca o usuário como bloqueado e descarta o que estava pendente para ele.
+
+    Os monitoramentos ficam guardados: se ele desbloquear, volta a receber.
+    """
+    ensure_user_blocked_column()
+
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        UPDATE users
+        SET blocked_at = COALESCE(blocked_at, CURRENT_TIMESTAMP)
+        WHERE id = %s
+    """, (user_id,))
+    cursor.execute("""
+        UPDATE notification_queue
+        SET status = 'failed',
+            error_message = 'user_blocked_bot',
+            updated_at = CURRENT_TIMESTAMP
+        WHERE user_id = %s
+          AND status = 'pending'
+    """, (user_id,))
+    conn.commit()
+    conn.close()
+
+
+def set_user_blocked_by_telegram_id(telegram_id, blocked):
+    """Atualiza o bloqueio a partir do aviso do Telegram (my_chat_member)."""
+    user = get_user_by_telegram_id(telegram_id)
+    if not user:
+        return
+
+    if blocked:
+        mark_user_blocked(user[0])
+        return
+
+    ensure_user_blocked_column()
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("UPDATE users SET blocked_at = NULL WHERE id = %s", (user[0],))
     conn.commit()
     conn.close()
 
@@ -1965,6 +2051,7 @@ def enqueue_notifications_bulk(
     is_prime=None,
 ):
     ensure_notification_queue_table()
+    ensure_user_blocked_column()
 
     clean_user_ids = []
     for user_id in user_ids:
@@ -2009,6 +2096,9 @@ def enqueue_notifications_bulk(
                 %s,
                 CURRENT_TIMESTAMP
             FROM input_users
+            JOIN users blocked_check
+              ON blocked_check.id = input_users.user_id
+             AND blocked_check.blocked_at IS NULL
             WHERE NOT EXISTS (
                 SELECT 1
                 FROM notification_queue queue
@@ -2097,29 +2187,43 @@ def get_products_lowest_prices(limit_products=200, start_date=None, end_date=Non
 
 
 def get_report_stats():
+    """Estatísticas do /relatorio. Quem bloqueou o bot não conta como ativo."""
+    ensure_user_blocked_column()
+
     conn = get_connection()
     cursor = conn.cursor()
 
     cursor.execute("""
+        WITH monitoring AS (
+            SELECT DISTINCT user_id FROM user_products
+        ),
+        top AS (
+            SELECT p.name, p.color, COUNT(up.user_id) AS total
+            FROM user_products up
+            JOIN products p ON p.id = up.product_id
+            JOIN users u ON u.id = up.user_id AND u.blocked_at IS NULL
+            GROUP BY p.id, p.name, p.color
+            ORDER BY total DESC
+            LIMIT 1
+        )
         SELECT
             (SELECT COUNT(*) FROM users) AS total_users,
-            (SELECT COUNT(DISTINCT user_id) FROM user_products) AS users_monitoring,
-            (
-                SELECT p.name
-                FROM user_products up
-                JOIN products p ON p.id = up.product_id
-                GROUP BY p.id, p.name
-                ORDER BY COUNT(up.user_id) DESC
-                LIMIT 1
-            ) AS top_product,
-            (
-                SELECT COUNT(up.user_id)
-                FROM user_products up
-                JOIN products p ON p.id = up.product_id
-                GROUP BY p.id
-                ORDER BY COUNT(up.user_id) DESC
-                LIMIT 1
-            ) AS top_product_count
+            (SELECT COUNT(*) FROM users
+              WHERE created_at >= CURRENT_TIMESTAMP - INTERVAL '7 days') AS new_7d,
+            (SELECT COUNT(*) FROM users
+              WHERE created_at >= CURRENT_TIMESTAMP - INTERVAL '30 days') AS new_30d,
+            (SELECT COUNT(*) FROM monitoring m
+               JOIN users u ON u.id = m.user_id
+              WHERE u.blocked_at IS NULL) AS users_monitoring,
+            (SELECT COUNT(*) FROM users WHERE blocked_at IS NOT NULL) AS blocked_users,
+            (SELECT COUNT(*) FROM monitoring m
+               JOIN users u ON u.id = m.user_id
+              WHERE u.blocked_at IS NOT NULL) AS blocked_with_monitorings,
+            (SELECT COUNT(*) FROM users
+              WHERE blocked_at >= CURRENT_TIMESTAMP - INTERVAL '30 days') AS blocked_30d,
+            (SELECT name FROM top) AS top_product,
+            (SELECT color FROM top) AS top_product_color,
+            (SELECT total FROM top) AS top_product_count
     """)
 
     row = cursor.fetchone()
@@ -2130,9 +2234,15 @@ def get_report_stats():
 
     return {
         "total_users": row[0],
-        "users_monitoring": row[1],
-        "top_product": row[2],
-        "top_product_count": row[3],
+        "new_users_7d": row[1],
+        "new_users_30d": row[2],
+        "users_monitoring": row[3],
+        "blocked_users": row[4],
+        "blocked_with_monitorings": row[5],
+        "blocked_users_30d": row[6],
+        "top_product": row[7],
+        "top_product_color": row[8],
+        "top_product_count": row[9],
     }
 
 

@@ -8,6 +8,7 @@ from telegram.ext import (
     Application,
     CommandHandler,
     CallbackQueryHandler,
+    ChatMemberHandler,
     ConversationHandler,
     MessageHandler,
     ContextTypes,
@@ -54,6 +55,7 @@ from database import (
     get_product_availability,
     OUT_OF_STOCK,
     product_display_name,
+    set_user_blocked_by_telegram_id,
 )
 
 from alerts import build_affiliate_link
@@ -353,16 +355,56 @@ async def relatorio(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ Não foi possível obter as estatísticas.")
         return
 
-    top = f"{stats['top_product']} ({stats['top_product_count']} usuário(s))" if stats["top_product"] else "—"
+    if stats["top_product"]:
+        top_name = product_display_name(stats["top_product"], stats["top_product_color"])
+        top = f"{top_name} ({stats['top_product_count']} usuário(s))"
+    else:
+        top = "—"
 
+    total = stats["total_users"] or 0
+    blocked = stats["blocked_users"] or 0
+    blocked_pct = (blocked / total * 100) if total else 0
+
+    # Texto simples (sem Markdown): nomes de produto podem ter caracteres
+    # que quebram a formatação.
     msg = (
-        "📊 *Relatório do Bot*\n\n"
-        f"👥 Total de usuários: *{stats['total_users']}*\n"
-        f"🔍 Monitorando ao menos 1 Kindle: *{stats['users_monitoring']}*\n"
-        f"🏆 Produto mais monitorado: *{top}*"
+        "📊 Relatório do Bot\n\n"
+        "👥 Usuários\n"
+        f"• Total: {total}\n"
+        f"• Novos nos últimos 7 dias: {stats['new_users_7d']}\n"
+        f"• Novos nos últimos 30 dias: {stats['new_users_30d']}\n"
+        f"• Monitorando ao menos 1 Kindle (ativos): {stats['users_monitoring']}\n\n"
+        "🚫 Bloqueios\n"
+        f"• Bloquearam o bot: {blocked} ({blocked_pct:.1f}% do total)\n"
+        f"• Bloqueados que tinham monitoramento: {stats['blocked_with_monitorings']}\n"
+        f"• Bloqueios nos últimos 30 dias: {stats['blocked_users_30d']}\n\n"
+        f"🏆 Produto mais monitorado: {top}\n\n"
+        "ℹ️ Bloqueios são detectados quando o Telegram avisa o bot ou quando "
+        "um envio falha; quem bloqueou não recebe mais mensagens nem conta "
+        "como ativo."
     )
 
-    await update.message.reply_text(msg, parse_mode="Markdown")
+    await update.message.reply_text(msg)
+
+
+async def track_bot_membership(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Registra bloqueio/desbloqueio do bot em conversas privadas."""
+    member_update = update.my_chat_member
+    if member_update is None or member_update.chat.type != "private":
+        return
+
+    new_status = member_update.new_chat_member.status
+    telegram_id = member_update.from_user.id
+
+    try:
+        if new_status == "kicked":
+            set_user_blocked_by_telegram_id(telegram_id, blocked=True)
+            logging.info("Usuário %s bloqueou o bot", telegram_id)
+        elif new_status == "member":
+            set_user_blocked_by_telegram_id(telegram_id, blocked=False)
+            logging.info("Usuário %s desbloqueou o bot", telegram_id)
+    except Exception:
+        logging.exception("Falha ao registrar bloqueio/desbloqueio de %s", telegram_id)
 
 
 # =========================
@@ -1780,6 +1822,11 @@ def main():
     app.add_handler(CommandHandler("remover", remover))
     app.add_handler(CommandHandler("relatorio", relatorio))
 
+    # Bloqueio/desbloqueio do bot pelo usuário (aviso do Telegram)
+    app.add_handler(
+        ChatMemberHandler(track_bot_membership, ChatMemberHandler.MY_CHAT_MEMBER)
+    )
+
     manual_handler = ConversationHandler(
         entry_points=[CommandHandler("manual", manual)],
         states={
@@ -1936,7 +1983,8 @@ def main():
 
     print("🤖 Bot rodando...")
 
-    app.run_polling()
+    # ALL_TYPES garante o recebimento de my_chat_member (bloqueio/desbloqueio).
+    app.run_polling(allowed_updates=Update.ALL_TYPES)
 
 
 if __name__ == "__main__":

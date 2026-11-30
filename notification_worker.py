@@ -15,6 +15,7 @@ from database import (
     create_tables,
     mark_notification_failed,
     mark_notification_sent,
+    mark_user_blocked,
     requeue_notification,
     release_notification_worker_lock,
     reset_stuck_sending_notifications,
@@ -136,6 +137,12 @@ def _process_item(item, max_retries):
 
     if outcome == "blocked":
         mark_notification_failed(item.id, "user_blocked_bot")
+        try:
+            # Para de enfileirar para esse usuário e descarta o que estava
+            # pendente; os monitoramentos ficam guardados.
+            mark_user_blocked(item.user_id)
+        except Exception:
+            logging.exception("Falha ao marcar user_id=%s como bloqueado", item.user_id)
         return "blocked"
 
     if item.retry_count + 1 >= max_retries:
