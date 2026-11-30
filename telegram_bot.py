@@ -50,7 +50,9 @@ from database import (
     enqueue_notifications_bulk,
     get_products_lowest_prices,
     get_alert_approval_request,
-    resolve_alert_approval_request
+    resolve_alert_approval_request,
+    get_product_availability,
+    OUT_OF_STOCK,
 )
 
 from alerts import build_affiliate_link
@@ -543,8 +545,6 @@ async def manual_prices(update: Update, context: ContextTypes.DEFAULT_TYPE):
     )
 
     success = process_product(
-        public_context=None,
-        prime_context=None,
         product=manual_product,
         manual=True,
         public_result=public_result,
@@ -1412,8 +1412,17 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
             else:
                 price_text = f"R$ {public_price:.2f}"
 
+        try:
+            out_of_stock = get_product_availability(product_id) == OUT_OF_STOCK
+        except Exception:
+            logging.exception("Falha ao ler disponibilidade do produto %s", product_id)
+            out_of_stock = False
+
+        stock_line = "📦 Fora de estoque\n" if out_of_stock else ""
+
         message += (
             f"✨ {display_name}\n"
+            f"{stock_line}"
             f"💵 Último preço:\n{price_text}\n"
             f"⏱️ Desde: {created_at.strftime('%d/%m/%Y')}\n\n"
         )

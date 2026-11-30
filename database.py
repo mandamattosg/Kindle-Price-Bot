@@ -213,6 +213,15 @@ CREATE TABLE IF NOT EXISTS notification_queue (
         ADD COLUMN IF NOT EXISTS admin_message_id BIGINT
     """)
 
+    cursor.execute("""
+        ALTER TABLE products
+        ADD COLUMN IF NOT EXISTS availability TEXT
+    """)
+    cursor.execute("""
+        ALTER TABLE products
+        ADD COLUMN IF NOT EXISTS availability_updated_at TIMESTAMP
+    """)
+
     conn.commit()
     conn.close()
 
@@ -1090,6 +1099,74 @@ def get_active_products():
     conn.close()
 
     return products
+
+
+# =========================
+# DISPONIBILIDADE (ESTOQUE)
+# =========================
+
+OUT_OF_STOCK = "OUT_OF_STOCK"
+_availability_columns_ready = False
+
+
+def ensure_product_availability_columns():
+    """Cria as colunas de disponibilidade em `products` (uma vez por processo)."""
+    global _availability_columns_ready
+    if _availability_columns_ready:
+        return
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute("""
+        ALTER TABLE products
+        ADD COLUMN IF NOT EXISTS availability TEXT
+    """)
+    cursor.execute("""
+        ALTER TABLE products
+        ADD COLUMN IF NOT EXISTS availability_updated_at TIMESTAMP
+    """)
+
+    conn.commit()
+    conn.close()
+    _availability_columns_ready = True
+
+
+def update_product_availability(product_id, availability):
+    """Salva o tipo de disponibilidade retornado pela Creators API
+    (ex.: IN_STOCK, OUT_OF_STOCK). None = desconhecido."""
+    ensure_product_availability_columns()
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute("""
+        UPDATE products
+        SET availability = %s,
+            availability_updated_at = CURRENT_TIMESTAMP
+        WHERE id = %s
+    """, (availability, product_id))
+
+    conn.commit()
+    conn.close()
+
+
+def get_product_availability(product_id):
+    ensure_product_availability_columns()
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute("""
+        SELECT availability
+        FROM products
+        WHERE id = %s
+    """, (product_id,))
+
+    row = cursor.fetchone()
+    conn.close()
+
+    return row[0] if row else None
 
 
 def get_user_products(telegram_id):
