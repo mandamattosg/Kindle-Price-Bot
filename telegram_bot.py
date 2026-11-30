@@ -949,6 +949,16 @@ def _parse_summary_period(text):
     return start_date, end_date, label
 
 
+# Modelos substituídos por versões novas (mesmo nome no bot). No resumo de
+# campanha eles aparecem em linha própria, identificados pela geração.
+REPLACED_MODEL_LABELS = {
+    "B0CFPL6CFY": "modelo 2024",  # Paperwhite 16GB
+    "B0CFPHTMDX": "modelo 2024",  # Paperwhite Signature 32GB
+    "B0CX8MT2M2": "modelo 2024",  # Colorsoft 16GB
+    "B0CX8Y3CMG": "modelo 2024",  # Colorsoft Signature 32GB
+}
+
+
 def _build_campaign_summary_message(event_name, rows):
     lines = [
         f"🎉 Resumo do evento: {event_name}",
@@ -956,8 +966,11 @@ def _build_campaign_summary_message(event_name, rows):
         "Menores preços encontrados:",
     ]
 
-    for _pid, name, color, _asin, lowest_price in rows:
+    for _pid, name, color, asin, lowest_price, active in rows:
         display_name = _build_product_display_name(name, color)
+        if not active:
+            label = REPLACED_MODEL_LABELS.get(asin, "modelo anterior")
+            display_name = f"{display_name} ({label})"
         lines.append(f"- {display_name}: R$ {float(lowest_price):.2f}")
 
     lines.extend([

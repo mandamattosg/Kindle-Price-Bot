@@ -2002,6 +2002,12 @@ def enqueue_notifications_bulk(
 
 
 def get_products_lowest_prices(limit_products=200, start_date=None, end_date=None):
+    """Menor preço de cada produto com histórico no período.
+
+    Inclui produtos inativos (ex.: modelos substituídos) que tiveram preço no
+    período, para o resumo de campanha não perder as promoções deles.
+    Retorna (id, name, color, asin, lowest_price, active).
+    """
     conn = get_connection()
     cursor = conn.cursor()
 
@@ -2012,7 +2018,8 @@ def get_products_lowest_prices(limit_products=200, start_date=None, end_date=Non
             p.name,
             p.color,
             p.asin,
-            MIN(best.best_price) AS lowest_price
+            MIN(best.best_price) AS lowest_price,
+            p.active
         FROM products p
         JOIN (
             SELECT
@@ -2027,9 +2034,8 @@ def get_products_lowest_prices(limit_products=200, start_date=None, end_date=Non
               AND (%s::DATE IS NULL OR captured_at < (%s::DATE + INTERVAL '1 day'))
         ) AS best
             ON best.product_id = p.id
-        WHERE p.active = 1
-        GROUP BY p.id, p.name, p.color, p.asin
-        ORDER BY p.display_order ASC, p.id ASC
+        GROUP BY p.id, p.name, p.color, p.asin, p.active, p.display_order
+        ORDER BY p.display_order ASC, p.active DESC, p.id ASC
         LIMIT %s
         """,
         (
