@@ -2,7 +2,7 @@ import logging
 from decimal import Decimal
 
 from alerts import build_affiliate_link
-from database import enqueue_notification, get_product_by_id
+from database import enqueue_notification, get_product_by_id, product_display_name
 
 MONEY_QUANTUM = Decimal("0.01")
 
@@ -32,10 +32,7 @@ def queue_price_alert(product_id, old_price, new_price, prime=False, target_user
         return 0
 
     asin = product[1]
-    product_name = product[2]
-
-    if "Básico" in product_name and product[3]:
-        product_name += f" — {product[3]}"
+    product_name = product_display_name(product[2], product[3])
 
     users = target_users or []
     if not users:

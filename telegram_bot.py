@@ -53,6 +53,7 @@ from database import (
     resolve_alert_approval_request,
     get_product_availability,
     OUT_OF_STOCK,
+    product_display_name,
 )
 
 from alerts import build_affiliate_link
@@ -235,9 +236,9 @@ def format_product_name(
     color: str | None,
     include_color: bool = False
 ):
-    if color and (include_color or "Básico" in name):
+    if include_color and color:
         return f"{name} — {color}"
-    return name
+    return product_display_name(name, color)
 
 
 async def handle_family_navigation(query, prefix: str) -> bool:
@@ -728,9 +729,7 @@ REMINDER_SELECT, REMINDER_MESSAGE, REMINDER_CONFIRM = range(4, 7)
 
 
 def _build_product_display_name(name, color):
-    if "Básico" in name and color:
-        return f"{name} — {color}"
-    return name
+    return product_display_name(name, color)
 
 
 async def lembrete(update: Update, context: ContextTypes.DEFAULT_TYPE):

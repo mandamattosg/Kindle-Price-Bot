@@ -1095,7 +1095,7 @@ def get_active_products():
     SELECT id, asin, name, color
     FROM products
     WHERE active = 1
-    ORDER BY display_order ASC
+    ORDER BY display_order ASC, id ASC
     """)
 
     products = cursor.fetchall()
@@ -1103,6 +1103,49 @@ def get_active_products():
     conn.close()
 
     return products
+
+
+# =========================
+# NOME DE EXIBIÇÃO (COR)
+# =========================
+
+_MULTI_COLOR_CACHE_TTL = 300  # segundos
+_multi_color_cache = {"loaded_at": 0.0, "names": frozenset()}
+
+
+def get_multi_color_product_names():
+    """Nomes de modelos com mais de uma cor ativa (ex.: Básico, Colorsoft Signature).
+
+    Cache de 5 min: é chamado em todo alerta/mensagem e o catálogo muda raramente.
+    """
+    import time
+
+    now = time.monotonic()
+    if now - _multi_color_cache["loaded_at"] < _MULTI_COLOR_CACHE_TTL:
+        return _multi_color_cache["names"]
+
+    conn = get_connection()
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT name
+        FROM products
+        WHERE active = 1 AND color IS NOT NULL AND color <> ''
+        GROUP BY name
+        HAVING COUNT(DISTINCT color) > 1
+    """)
+    names = frozenset(row[0] for row in cursor.fetchall())
+    conn.close()
+
+    _multi_color_cache["loaded_at"] = now
+    _multi_color_cache["names"] = names
+    return names
+
+
+def product_display_name(name, color):
+    """Nome do produto com a cor quando o modelo é vendido em mais de uma cor."""
+    if color and name in get_multi_color_product_names():
+        return f"{name} — {color}"
+    return name
 
 
 # =========================

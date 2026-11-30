@@ -7,7 +7,8 @@ from dotenv import load_dotenv
 from database import (
     get_users_by_product,
     get_product_by_id,
-    remove_all_monitorings_by_telegram_id
+    remove_all_monitorings_by_telegram_id,
+    product_display_name,
 )
 from notifications import send_admin_alert
 
@@ -54,9 +55,7 @@ def send_price_alert(product_id, old_price, new_price, prime=False, target_users
         return False
 
     asin = product[1]
-    product_name = product[2]
-    if "Básico" in product_name and product[3]:  # cor
-        product_name += f" — {product[3]}"
+    product_name = product_display_name(product[2], product[3])
 
     affiliate_link = build_affiliate_link(asin)
 
