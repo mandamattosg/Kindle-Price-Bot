@@ -154,6 +154,26 @@ def _process_item(item, max_retries):
     return "requeued"
 
 
+def _format_duration(seconds):
+    seconds = max(0, int(seconds))
+    if seconds < 60:
+        return f"{seconds}s"
+    minutes, seconds = divmod(seconds, 60)
+    if minutes < 60:
+        return f"{minutes}min {seconds}s"
+    hours, minutes = divmod(minutes, 60)
+    return f"{hours}h {minutes}min"
+
+
+def _summary_is_due(cycle_started_at, total_items, min_items, max_wait_seconds):
+    """Resumo agrupado: sai com N envios acumulados ou após o tempo máximo."""
+    if cycle_started_at is None or total_items == 0:
+        return False
+    if total_items >= min_items:
+        return True
+    return (datetime.now() - cycle_started_at).total_seconds() >= max_wait_seconds
+
+
 def _send_cycle_summary(cycle_started_at, stats, total_items):
     summary_enabled = os.getenv("NOTIFICATION_WORKER_ADMIN_SUMMARY", "1").strip().lower() in {
         "1", "true", "yes", "on"
@@ -161,20 +181,22 @@ def _send_cycle_summary(cycle_started_at, stats, total_items):
     if not summary_enabled:
         return
 
-    duration_seconds = max(0, int((datetime.now() - cycle_started_at).total_seconds()))
+    now = datetime.now()
+    duration = _format_duration((now - cycle_started_at).total_seconds())
+    # Bloqueados entram como "concluídos", mas não são listados aqui:
+    # o total de bloqueios aparece no /relatorio.
     completed = stats["sent"] + stats["failed"] + stats["blocked"]
     success_rate = (stats["sent"] / total_items * 100) if total_items else 0
     failure_rate = (stats["failed"] / total_items * 100) if total_items else 0
     completion_rate = (completed / total_items * 100) if total_items else 0
 
     message = (
-        "📬 Resumo do worker de notificacoes\n\n"
-        f"Tempo de drenagem: {duration_seconds}s\n"
+        "📬 Resumo do worker de notificações\n\n"
+        f"Período: {cycle_started_at:%d/%m %H:%M} a {now:%H:%M} ({duration})\n"
         f"Progresso: {completed}/{total_items} ({completion_rate:.1f}%)\n"
         f"✅ Enviadas: {stats['sent']} ({success_rate:.1f}%)\n"
         f"🔁 Tentativas reenfileiradas: {stats['requeued']}\n"
-        f"⛔ Falha definitiva: {stats['failed']} ({failure_rate:.1f}%)\n"
-        f"🚫 Usuario bloqueou bot: {stats['blocked']}"
+        f"⛔ Falha definitiva: {stats['failed']} ({failure_rate:.1f}%)"
     )
 
     send_admin_alert(message)
@@ -192,6 +214,10 @@ def run_worker_forever():
     poll_interval = float(os.getenv("NOTIFICATION_WORKER_POLL_INTERVAL", "1.5"))
     batch_sleep = float(os.getenv("NOTIFICATION_WORKER_BATCH_SLEEP", "0.6"))
     max_retries = int(os.getenv("NOTIFICATION_WORKER_MAX_RETRIES", "5"))
+    # Resumo ao admin agrupado: só sai com N mensagens acumuladas ou depois
+    # de X minutos desde a primeira mensagem ainda não reportada.
+    summary_min_items = max(1, int(os.getenv("NOTIFICATION_WORKER_SUMMARY_MIN_ITEMS", "15")))
+    summary_max_wait_seconds = 60 * float(os.getenv("NOTIFICATION_WORKER_SUMMARY_MAX_WAIT_MINUTES", "60"))
 
     recovered = reset_stuck_sending_notifications()
     if recovered > 0:
@@ -218,7 +244,12 @@ def run_worker_forever():
             items = claim_pending_notifications(batch_size=batch_size)
 
             if not items:
-                if had_activity_in_cycle and cycle_started_at is not None:
+                if had_activity_in_cycle and _summary_is_due(
+                    cycle_started_at,
+                    len(cycle_item_ids),
+                    summary_min_items,
+                    summary_max_wait_seconds,
+                ):
                     _send_cycle_summary(
                         cycle_started_at,
                         cycle_stats,
