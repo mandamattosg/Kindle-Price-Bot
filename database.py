@@ -653,6 +653,10 @@ def reset_stuck_sending_notifications(max_minutes=10):
 
 def acquire_notification_worker_lock(lock_key=982451653):
     conn = get_connection()
+    # Advisory lock de sessão não precisa de transação. Sem autocommit, o
+    # psycopg abre uma transação implícita que fica "idle in transaction"
+    # durante toda a vida do worker.
+    conn.autocommit = True
     cursor = conn.cursor()
 
     cursor.execute("SELECT pg_try_advisory_lock(%s)", (int(lock_key),))
