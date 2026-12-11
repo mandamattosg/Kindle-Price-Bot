@@ -59,7 +59,7 @@ from database import (
 
 from alerts import build_affiliate_link
 from price_api import process_product, PriceResult
-from notification_queue import PRICE_DISCLAIMER, format_price_timestamp, queue_price_alert
+from notification_queue import PRICE_DISCLAIMER, format_brl, format_price_timestamp, queue_price_alert
 from promotion_approval import dispatch_approved_promotion_alerts, is_promotion_approval_enabled
 
 load_dotenv()
@@ -1272,11 +1272,11 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
             # - default: show public as generic price (without label)
             # - exception: if prime is lower than public, show prime value
             if public_price is None:
-                price_text = f"R$ {prime_price:.2f}"
+                price_text = f"R$ {format_brl(prime_price)}"
             elif prime_price is not None and prime_price < public_price:
-                price_text = f"R$ {prime_price:.2f}"
+                price_text = f"R$ {format_brl(prime_price)}"
             else:
-                price_text = f"R$ {public_price:.2f}"
+                price_text = f"R$ {format_brl(public_price)}"
 
             price_time_line = f"🕒 {format_price_timestamp(captured_at_brasilia)}\n"
             shown_any_price = True

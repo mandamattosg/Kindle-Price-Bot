@@ -14,17 +14,15 @@ MONEY_QUANTUM = Decimal("0.01")
 # Exigências do Programa de Associados para exibir preço: horário da consulta
 # junto ao preço e aviso de que preço e disponibilidade podem mudar.
 PRICE_DISCLAIMER = (
-    "Os preços e a disponibilidade dos produtos estão corretos na data e no "
-    "horário indicados e poderão sofrer alterações."
+    "ℹ️ Preço e disponibilidade válidos no horário indicado e sujeitos a alteração."
 )
 
 
 def format_price_timestamp(captured_at_brasilia):
-    """'Preço na Amazon.com.br em 11/12 às 14:11 (horário de Brasília).'"""
+    """'Preço da Amazon em 11/12 às 14:11' (horário de Brasília)."""
     return (
-        "Preço na Amazon.com.br em "
-        f"{captured_at_brasilia:%d/%m} às {captured_at_brasilia:%H:%M} "
-        "(horário de Brasília)."
+        "Preço da Amazon em "
+        f"{captured_at_brasilia:%d/%m} às {captured_at_brasilia:%H:%M}"
     )
 
 
@@ -32,6 +30,11 @@ def to_money(value):
     if value is None:
         return None
     return Decimal(str(value)).quantize(MONEY_QUANTUM)
+
+
+def format_brl(value):
+    """Decimal/float -> '1.049,00' (padrão brasileiro, sem o 'R$')."""
+    return f"{to_money(value):,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
 def build_price_alert_message(product_name, old_price, new_price, prime=False, captured_at_brasilia=None):
@@ -44,9 +47,9 @@ def build_price_alert_message(product_name, old_price, new_price, prime=False, c
     return (
         "🚨 KINDLE EM PROMOÇÃO AGORA!!\n\n"
         f"📖 {product_name}\n\n"
-        f"💸 De: R$ {to_money(old_price):.2f}\n"
-        f"🔥 Por: R$ {to_money(new_price):.2f}{prime_tag}\n\n"
-        f"{timestamp}"
+        f"💸 De: R$ {format_brl(old_price)}\n"
+        f"🔥 Por: R$ {format_brl(new_price)}{prime_tag}\n"
+        f"{timestamp}\n"
         f"{PRICE_DISCLAIMER}"
     )
 
