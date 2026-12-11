@@ -16,6 +16,7 @@ from database import (
     mark_notification_failed,
     mark_notification_sent,
     mark_user_blocked,
+    purge_expired_price_data,
     requeue_notification,
     release_notification_worker_lock,
     reset_stuck_sending_notifications,
@@ -25,6 +26,8 @@ from database import (
 load_dotenv()
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
+
+PURGE_INTERVAL_SECONDS = 3600
 
 logging.basicConfig(
     level=logging.INFO,
@@ -244,9 +247,21 @@ def run_worker_forever():
         "blocked": 0,
     }
     had_activity_in_cycle = False
+    last_purge_at = 0.0
 
     try:
         while True:
+            # Licença da Creators API: preços com mais de 24h são apagados.
+            # O cron também limpa, mas o worker garante isso mesmo se o cron
+            # falhar por um dia.
+            if time.monotonic() - last_purge_at >= PURGE_INTERVAL_SECONDS:
+                last_purge_at = time.monotonic()
+                try:
+                    purged = purge_expired_price_data()
+                    logging.info("Preços com mais de 24h apagados: %s", purged)
+                except Exception:
+                    logging.exception("Falha ao apagar preços com mais de 24h")
+
             items = claim_pending_notifications(batch_size=batch_size)
 
             if not items:

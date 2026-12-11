@@ -38,7 +38,7 @@ from database import (
     add_user_product,
     get_user_products,
     get_last_prices,
-    get_product_price_history,
+    get_current_price_info,
     initialize_user_product_state,
     get_active_product_promotion_state,
     deactivate_product_promotion_state,
@@ -49,7 +49,6 @@ from database import (
     enqueue_coupon_notifications_bulk,
     get_users_who_received_product_alert,
     enqueue_notifications_bulk,
-    get_products_lowest_prices,
     get_alert_approval_request,
     resolve_alert_approval_request,
     get_product_availability,
@@ -60,7 +59,7 @@ from database import (
 
 from alerts import build_affiliate_link
 from price_api import process_product, PriceResult
-from notification_queue import queue_price_alert
+from notification_queue import PRICE_DISCLAIMER, format_price_timestamp, queue_price_alert
 from promotion_approval import dispatch_approved_promotion_alerts, is_promotion_approval_enabled
 
 load_dotenv()
@@ -178,7 +177,7 @@ def get_welcome_message(update: Update):
     if is_admin_user(update):
         message = message.replace(
             "/ajuda → mostrar esta mensagem novamente",
-            "/ajuda → mostrar esta mensagem novamente\n/manual → registrar preços manualmente (admin)\n/relatorio → relatório de uso do bot (admin)\n/cupom → enviar mensagem para usuários ativos (admin)\n/lembrete → reenviar aviso para quem recebeu alerta (admin)\n/resumo → enviar resumo de campanha (admin)\n/encerraroferta → parar alertas dessa promoção a partir de uma data (admin)"
+            "/ajuda → mostrar esta mensagem novamente\n/manual → registrar preços manualmente (admin)\n/relatorio → relatório de uso do bot (admin)\n/cupom → enviar mensagem para usuários ativos (admin)\n/lembrete → reenviar aviso para quem recebeu alerta (admin)\n/encerraroferta → parar alertas dessa promoção a partir de uma data (admin)"
         )
     return message
 
@@ -1006,225 +1005,10 @@ async def lembrete_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 # =========================
-# RESUMO (ADMIN)
-# =========================
-
-SUMMARY_EVENT_NAME, SUMMARY_PERIOD, SUMMARY_CONFIRM = range(7, 10)
-PROMO_END_SELECT, PROMO_END_DATE, PROMO_END_CONFIRM = range(10, 13)
-
-
-def _parse_summary_period(text):
-    raw = (text or "").strip()
-    if not raw:
-        return None, None, None
-
-    normalized = raw.lower().replace(" até ", " a ")
-
-    if " a " in normalized:
-        pieces = [piece.strip() for piece in normalized.split(" a ", 1)]
-        if len(pieces) != 2:
-            return None, None, None
-        left, right = pieces[0], pieces[1]
-        try:
-            start_date = datetime.strptime(left, "%d/%m/%Y").date()
-            end_date = datetime.strptime(right, "%d/%m/%Y").date()
-        except ValueError:
-            return None, None, None
-    else:
-        try:
-            start_date = datetime.strptime(normalized, "%d/%m/%Y").date()
-            end_date = start_date
-        except ValueError:
-            return None, None, None
-
-    if end_date < start_date:
-        return None, None, None
-
-    label = f"{start_date.strftime('%d/%m/%Y')} a {end_date.strftime('%d/%m/%Y')}"
-    return start_date, end_date, label
-
-
-def _build_campaign_summary_message(event_name, rows):
-    lines = [
-        f"🎉 Resumo do evento: {event_name}",
-        "",
-        "Menores preços encontrados:",
-    ]
-
-    for _pid, name, color, _asin, lowest_price, active in rows:
-        display_name = _build_product_display_name(name, color)
-        if not active:
-            display_name = f"{display_name} (fora de linha)"
-        lines.append(f"- {display_name}: R$ {float(lowest_price):.2f}")
-
-    lines.extend([
-        "",
-        "🔍 O bot continuará monitorando promoções para você.",
-    ])
-
-    return "\n".join(lines)
-
-
-async def resumo(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin_user(update):
-        await update.message.reply_text(
-            "❌ Você não tem permissão para usar este comando."
-        )
-        return ConversationHandler.END
-
-    ensure_user(update)
-
-    await update.message.reply_text(
-        "📝 Qual o nome do evento para o resumo da campanha?"
-    )
-
-    return SUMMARY_EVENT_NAME
-
-
-async def resumo_receive_event_name(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin_user(update):
-        await update.message.reply_text(
-            "❌ Você não tem permissão para usar este comando."
-        )
-        return ConversationHandler.END
-
-    event_name = (update.message.text or "").strip()
-    if not event_name:
-        await update.message.reply_text("❌ Nome do evento vazio. Envie novamente.")
-        return SUMMARY_EVENT_NAME
-
-    context.user_data["summary_event_name"] = event_name
-
-    await update.message.reply_text(
-        "📅 Informe o período do resumo.\n"
-        "Formato: DD/MM/AAAA a DD/MM/AAAA\n"
-        "Exemplo: 10/07/2026 a 16/07/2026\n\n"
-        "Se preferir um único dia: DD/MM/AAAA"
-    )
-
-    return SUMMARY_PERIOD
-
-
-async def resumo_receive_period(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin_user(update):
-        await update.message.reply_text(
-            "❌ Você não tem permissão para usar este comando."
-        )
-        return ConversationHandler.END
-
-    event_name = context.user_data.get("summary_event_name")
-    if not event_name:
-        await update.message.reply_text("❌ Evento não encontrado. Reinicie com /resumo.")
-        return ConversationHandler.END
-
-    start_date, end_date, _period_label = _parse_summary_period(update.message.text or "")
-    if start_date is None:
-        await update.message.reply_text(
-            "❌ Período inválido. Use:\n"
-            "DD/MM/AAAA a DD/MM/AAAA\n"
-            "ou somente DD/MM/AAAA"
-        )
-        return SUMMARY_PERIOD
-
-    rows = get_products_lowest_prices(
-        limit_products=200,
-        start_date=start_date,
-        end_date=end_date,
-    )
-    if not rows:
-        await update.message.reply_text(
-            "ℹ️ Sem histórico de preços suficiente para montar o resumo nesse período."
-        )
-        return SUMMARY_PERIOD
-
-    summary_message = _build_campaign_summary_message(event_name, rows)
-    context.user_data["summary_message"] = summary_message
-
-    reply_markup = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("✅ Confirmar envio", callback_data="summary_yes"),
-            InlineKeyboardButton("❌ Cancelar", callback_data="summary_no"),
-        ]
-    ])
-
-    await update.message.reply_text(
-        "Confirma o envio deste resumo?\n\n"
-        f"{summary_message}",
-        reply_markup=reply_markup
-    )
-
-    return SUMMARY_CONFIRM
-
-
-async def resumo_confirm(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    query = update.callback_query
-    await query.answer()
-
-    if not is_admin_user(update):
-        await query.answer("Sem permissão", show_alert=True)
-        return ConversationHandler.END
-
-    if query.data == "summary_no":
-        context.user_data.pop("summary_message", None)
-        context.user_data.pop("summary_event_name", None)
-        await query.edit_message_reply_markup(reply_markup=None)
-        await query.message.reply_text("❌ Envio do resumo cancelado.")
-        return ConversationHandler.END
-
-    summary_message = context.user_data.get("summary_message")
-    if not summary_message:
-        await query.edit_message_reply_markup(reply_markup=None)
-        await query.message.reply_text("❌ Resumo não encontrado. Reinicie com /resumo.")
-        return ConversationHandler.END
-
-    users = get_users_with_active_monitorings()
-    user_ids = [user_id for user_id, _telegram_id in users]
-
-    if not user_ids:
-        await query.edit_message_reply_markup(reply_markup=None)
-        await query.message.reply_text("ℹ️ Não há usuários ativos para receber o resumo.")
-        return ConversationHandler.END
-
-    try:
-        queued_count = enqueue_notifications_bulk(
-            user_ids=user_ids,
-            message=summary_message,
-            product_id=None,
-            button_url=None,
-            old_price=None,
-            new_price=None,
-            is_prime=False,
-        )
-        fail_count = max(0, len(user_ids) - queued_count)
-    except Exception as exc:
-        queued_count = 0
-        fail_count = len(user_ids)
-        logging.warning("Falha ao enfileirar resumo em lote: %s", str(exc))
-
-    context.user_data.pop("summary_message", None)
-    context.user_data.pop("summary_event_name", None)
-
-    await query.edit_message_reply_markup(reply_markup=None)
-    send_admin_alert(
-        "✅ Resumo de campanha enfileirado\n"
-        f"Mensagens enfileiradas: {queued_count}\n"
-        f"Falhas ao enfileirar: {fail_count}\n\n"
-        "ℹ️ O envio será feito pelo notification worker."
-    )
-
-    return ConversationHandler.END
-
-
-async def resumo_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    context.user_data.pop("summary_message", None)
-    context.user_data.pop("summary_event_name", None)
-    await update.message.reply_text("❌ Comando resumo cancelado.")
-    return ConversationHandler.END
-
-
-# =========================
 # ENCERRAR OFERTA (ADMIN)
 # =========================
+
+PROMO_END_SELECT, PROMO_END_DATE, PROMO_END_CONFIRM = range(10, 13)
 
 def _parse_promo_end_date(text):
     raw = (text or "").strip().lower()
@@ -1453,6 +1237,7 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     message = "📊 Seus monitoramentos:\n\n"
+    shown_any_price = False
     links_keyboard = []
     multi_color_families = get_multi_color_family_names(get_active_products())
 
@@ -1473,41 +1258,28 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
         ])
 
-        last_prices = get_last_prices(product_id)
+        # Só preço consultado nas últimas 24h, com o horário da consulta
+        # (licença da Creators API e regras do Programa de Associados).
+        price_info = get_current_price_info(product_id)
+        price_time_line = ""
 
-        if last_prices is None:
-            price_text = "indisponível"
+        if price_info is None:
+            price_text = "indisponível no momento"
         else:
-            # Fallback: if latest row has None, use the most recent registered
-            # value for that specific field in price history.
-            history = get_product_price_history(product_id, limit=100)
-
-            public_price = last_prices.public_price
-            prime_price = last_prices.prime_price
-
-            if public_price is None:
-                for hist_public, _ in history:
-                    if hist_public is not None:
-                        public_price = hist_public
-                        break
-
-            if prime_price is None:
-                for _, hist_prime in history:
-                    if hist_prime is not None:
-                        prime_price = hist_prime
-                        break
+            public_price, prime_price, captured_at_brasilia = price_info
 
             # Display rule:
             # - default: show public as generic price (without label)
             # - exception: if prime is lower than public, show prime value
-            if public_price is None and prime_price is None:
-                price_text = "indisponível"
-            elif public_price is None:
+            if public_price is None:
                 price_text = f"R$ {prime_price:.2f}"
             elif prime_price is not None and prime_price < public_price:
                 price_text = f"R$ {prime_price:.2f}"
             else:
                 price_text = f"R$ {public_price:.2f}"
+
+            price_time_line = f"🕒 {format_price_timestamp(captured_at_brasilia)}\n"
+            shown_any_price = True
 
         try:
             out_of_stock = get_product_availability(product_id) == OUT_OF_STOCK
@@ -1521,8 +1293,12 @@ async def status(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"✨ {display_name}\n"
             f"{stock_line}"
             f"💵 Último preço:\n{price_text}\n"
-            f"⏱️ Desde: {created_at.strftime('%d/%m/%Y')}\n\n"
+            f"{price_time_line}"
+            f"⏱️ Monitorando desde: {created_at.strftime('%d/%m/%Y')}\n\n"
         )
+
+    if shown_any_price:
+        message += PRICE_DISCLAIMER
 
     await update.message.reply_text(
         message,
@@ -1961,37 +1737,6 @@ def main():
     )
 
     app.add_handler(lembrete_handler)
-
-    resumo_handler = ConversationHandler(
-        entry_points=[CommandHandler("resumo", resumo)],
-        states={
-            SUMMARY_EVENT_NAME: [
-                MessageHandler(
-                    filters.TEXT & ~filters.COMMAND,
-                    resumo_receive_event_name
-                )
-            ],
-            SUMMARY_PERIOD: [
-                MessageHandler(
-                    filters.TEXT & ~filters.COMMAND,
-                    resumo_receive_period
-                )
-            ],
-            SUMMARY_CONFIRM: [
-                CallbackQueryHandler(
-                    resumo_confirm,
-                    pattern=r"^summary_(yes|no)$"
-                )
-            ],
-        },
-        fallbacks=[
-            CommandHandler("cancel", resumo_cancel)
-        ],
-        per_chat=True,
-        per_user=True
-    )
-
-    app.add_handler(resumo_handler)
 
     encerrar_oferta_handler = ConversationHandler(
         entry_points=[CommandHandler("encerraroferta", encerrar_oferta)],

@@ -226,9 +226,154 @@ CREATE TABLE IF NOT EXISTS notification_queue (
         ADD COLUMN IF NOT EXISTS blocked_at TIMESTAMP
     """)
     _add_migration_columns(cursor)
+    _add_price_retention_columns(cursor)
 
     conn.commit()
     conn.close()
+
+
+# =========================
+# RETENÇÃO DE PREÇOS (LICENÇA DA CREATORS API)
+# =========================
+#
+# Dados de produto vindos da API (preço, disponibilidade) só podem ficar
+# guardados por até 24 horas. Todo preço guardado tem um horário, e
+# purge_expired_price_data() apaga ou zera o que passar desse prazo.
+
+PRICE_RETENTION_HOURS = 24
+
+_price_retention_columns_ready = False
+
+
+def _add_price_retention_columns(cursor):
+    """Horário de cada preço guardado fora do price_history."""
+    for column in ("last_seen_at", "last_notified_at", "pending_alert_at"):
+        cursor.execute(f"""
+            ALTER TABLE user_product_state
+            ADD COLUMN IF NOT EXISTS {column} TIMESTAMP
+        """)
+    cursor.execute("""
+        ALTER TABLE product_promotion_state
+        ADD COLUMN IF NOT EXISTS alert_prices_at TIMESTAMP
+    """)
+
+
+def ensure_price_retention_columns():
+    """Cria as colunas de horário dos preços (uma vez por processo)."""
+    global _price_retention_columns_ready
+    if _price_retention_columns_ready:
+        return
+
+    ensure_product_promotion_state_table()
+    conn = get_connection()
+    cursor = conn.cursor()
+    _add_price_retention_columns(cursor)
+    conn.commit()
+    conn.close()
+    _price_retention_columns_ready = True
+
+
+def purge_expired_price_data(hours=PRICE_RETENTION_HOURS, other_days=60):
+    """Apaga ou zera todo preço vindo da API com mais de `hours` horas.
+
+    Mensagens sem preço (cupons, lembretes do admin) seguem o prazo antigo
+    de `other_days` dias. Retorna um dict com o total afetado por tabela.
+    """
+    ensure_notification_queue_table()
+    ensure_alert_approval_table()
+    ensure_price_retention_columns()
+    ensure_product_availability_columns()
+
+    conn = get_connection()
+    cursor = conn.cursor()
+    cutoff = "CURRENT_TIMESTAMP - make_interval(hours => %s)"
+    result = {}
+
+    cursor.execute(f"DELETE FROM price_history WHERE captured_at < {cutoff}", (hours,))
+    result["price_history"] = cursor.rowcount
+
+    # Alertas de preço: o texto e as colunas têm o preço.
+    cursor.execute(f"""
+        DELETE FROM notification_queue
+        WHERE (
+                product_id IS NOT NULL
+                OR old_price IS NOT NULL
+                OR new_price IS NOT NULL
+                OR price_captured_at IS NOT NULL
+              )
+          AND COALESCE(price_captured_at, created_at) < {cutoff}
+    """, (hours,))
+    result["notification_queue"] = cursor.rowcount
+
+    cursor.execute("""
+        DELETE FROM notification_queue
+        WHERE created_at < CURRENT_TIMESTAMP - make_interval(days => %s)
+    """, (other_days,))
+    result["notification_queue"] += cursor.rowcount
+
+    cursor.execute(f"DELETE FROM alert_approvals WHERE requested_at < {cutoff}", (hours,))
+    result["alert_approvals"] = cursor.rowcount
+
+    # Preços sem horário (de antes desta mudança) também contam como vencidos.
+    cursor.execute(f"""
+        UPDATE user_product_state
+        SET last_seen_price = CASE
+                WHEN last_seen_at IS NULL OR last_seen_at < {cutoff} THEN NULL
+                ELSE last_seen_price END,
+            last_seen_at = CASE
+                WHEN last_seen_at IS NULL OR last_seen_at < {cutoff} THEN NULL
+                ELSE last_seen_at END,
+            last_notified_price = CASE
+                WHEN last_notified_at IS NULL OR last_notified_at < {cutoff} THEN NULL
+                ELSE last_notified_price END,
+            last_notified_at = CASE
+                WHEN last_notified_at IS NULL OR last_notified_at < {cutoff} THEN NULL
+                ELSE last_notified_at END,
+            pending_alert_old_price = CASE
+                WHEN pending_alert_at IS NULL OR pending_alert_at < {cutoff} THEN NULL
+                ELSE pending_alert_old_price END,
+            pending_alert_new_price = CASE
+                WHEN pending_alert_at IS NULL OR pending_alert_at < {cutoff} THEN NULL
+                ELSE pending_alert_new_price END,
+            pending_alert_prime = CASE
+                WHEN pending_alert_at IS NULL OR pending_alert_at < {cutoff} THEN NULL
+                ELSE pending_alert_prime END,
+            pending_alert_at = CASE
+                WHEN pending_alert_at IS NULL OR pending_alert_at < {cutoff} THEN NULL
+                ELSE pending_alert_at END
+        WHERE (last_seen_price IS NOT NULL
+               AND (last_seen_at IS NULL OR last_seen_at < {cutoff}))
+           OR (last_notified_price IS NOT NULL
+               AND (last_notified_at IS NULL OR last_notified_at < {cutoff}))
+           OR ((pending_alert_old_price IS NOT NULL OR pending_alert_new_price IS NOT NULL)
+               AND (pending_alert_at IS NULL OR pending_alert_at < {cutoff}))
+    """, (hours,) * 11)
+    result["user_product_state"] = cursor.rowcount
+
+    cursor.execute(f"""
+        UPDATE product_promotion_state
+        SET is_active = FALSE,
+            alert_old_price = NULL,
+            alert_new_price = NULL,
+            alert_prices_at = NULL,
+            ended_at = COALESCE(ended_at, CURRENT_TIMESTAMP),
+            updated_at = CURRENT_TIMESTAMP
+        WHERE (alert_old_price IS NOT NULL OR alert_new_price IS NOT NULL)
+          AND (alert_prices_at IS NULL OR alert_prices_at < {cutoff})
+    """, (hours,))
+    result["product_promotion_state"] = cursor.rowcount
+
+    cursor.execute(f"""
+        UPDATE products
+        SET availability = NULL
+        WHERE availability IS NOT NULL
+          AND (availability_updated_at IS NULL OR availability_updated_at < {cutoff})
+    """, (hours,))
+    result["products"] = cursor.rowcount
+
+    conn.commit()
+    conn.close()
+    return result
 
 
 def _add_migration_columns(cursor):
@@ -361,6 +506,11 @@ CREATE TABLE IF NOT EXISTS notification_queue (
         ALTER TABLE notification_queue
         ALTER COLUMN product_id DROP NOT NULL
     """)
+    # Horário da consulta à API do preço do alerta (licença: no máximo 24h).
+    cursor.execute("""
+        ALTER TABLE notification_queue
+        ADD COLUMN IF NOT EXISTS price_captured_at TIMESTAMP
+    """)
 
     conn.commit()
     conn.close()
@@ -387,7 +537,8 @@ def enqueue_notification(
     button_url=None,
     old_price=None,
     new_price=None,
-    is_prime=None
+    is_prime=None,
+    price_captured_at=None
 ):
     ensure_notification_queue_table()
     ensure_user_blocked_column()
@@ -406,9 +557,10 @@ def enqueue_notification(
             old_price,
             new_price,
             is_prime,
+            price_captured_at,
             updated_at
         )
-        SELECT %s, %s, %s, 'pending', CURRENT_TIMESTAMP, %s, %s, %s, %s, CURRENT_TIMESTAMP
+        SELECT %s, %s, %s, 'pending', CURRENT_TIMESTAMP, %s, %s, %s, %s, %s, CURRENT_TIMESTAMP
         WHERE NOT EXISTS (
             SELECT 1
             FROM notification_queue
@@ -430,6 +582,7 @@ def enqueue_notification(
         old_price,
         new_price,
         is_prime,
+        price_captured_at,
         user_id,
         product_id,
         new_price,
@@ -541,6 +694,12 @@ def claim_pending_notifications(batch_size=50):
             FROM notification_queue
             WHERE status = 'pending'
               AND available_at <= CURRENT_TIMESTAMP
+              -- Preço com mais de 24h não é enviado (licença da Creators API);
+              -- purge_expired_price_data() apaga esses itens.
+              AND (
+                  price_captured_at IS NULL
+                  OR price_captured_at >= CURRENT_TIMESTAMP - INTERVAL '24 hours'
+              )
             ORDER BY created_at ASC, id ASC
             FOR UPDATE SKIP LOCKED
             LIMIT %s
@@ -778,12 +937,16 @@ def get_or_create_alert_approval_request(
         row = cursor.fetchone()
         if row and row[1] in ("approved", "rejected"):
             # Decisao antiga nao vale para uma nova queda ao mesmo preco.
-            max_age_days = int(os.getenv("APPROVAL_MAX_AGE_DAYS", "7"))
+            # No maximo 24h: a aprovacao guarda precos da API (licenca).
+            max_age_hours = min(
+                PRICE_RETENTION_HOURS,
+                int(os.getenv("APPROVAL_MAX_AGE_HOURS", str(PRICE_RETENTION_HOURS))),
+            )
             cursor.execute("""
                 SELECT
                     (%s::boolean
                      AND COALESCE(aa.decided_at, aa.requested_at)
-                         < CURRENT_TIMESTAMP - (%s * INTERVAL '1 day'))
+                         < CURRENT_TIMESTAMP - (%s * INTERVAL '1 hour'))
                     OR EXISTS (
                         SELECT 1
                         FROM price_history ph
@@ -794,7 +957,7 @@ def get_or_create_alert_approval_request(
                     )
                 FROM alert_approvals aa
                 WHERE aa.id = %s
-            """, (row[1] == "approved", max_age_days, row[0]))
+            """, (row[1] == "approved", max_age_hours, row[0]))
             expired = bool(cursor.fetchone()[0])
             if not expired:
                 conn.commit()
@@ -1422,6 +1585,7 @@ def get_active_product_promotion_state(product_id, require_approved=False):
 
 def upsert_active_product_promotion_state(product_id, alert_old_price, alert_new_price, alert_prime=False):
     ensure_product_promotion_state_table()
+    ensure_price_retention_columns()
 
     conn = get_connection()
     cursor = conn.cursor()
@@ -1435,10 +1599,18 @@ def upsert_active_product_promotion_state(product_id, alert_old_price, alert_new
             alert_prime,
             stop_alerts_from_date,
             started_at,
-            ended_at
-        ) VALUES (%s, TRUE, %s, %s, %s, NULL, CURRENT_TIMESTAMP, NULL)
+            ended_at,
+            alert_prices_at
+        ) VALUES (%s, TRUE, %s, %s, %s, NULL, CURRENT_TIMESTAMP, NULL, CURRENT_TIMESTAMP)
         ON CONFLICT (product_id) DO UPDATE
         SET
+            -- Horário de quando estes preços foram definidos (retenção de 24h).
+            alert_prices_at = CASE
+                WHEN product_promotion_state.alert_old_price IS NOT DISTINCT FROM EXCLUDED.alert_old_price
+                     AND product_promotion_state.alert_new_price IS NOT DISTINCT FROM EXCLUDED.alert_new_price
+                     AND product_promotion_state.alert_prices_at IS NOT NULL
+                THEN product_promotion_state.alert_prices_at
+                ELSE CURRENT_TIMESTAMP END,
             is_active = TRUE,
             alert_old_price = EXCLUDED.alert_old_price,
             alert_new_price = EXCLUDED.alert_new_price,
@@ -1517,6 +1689,77 @@ def upsert_user_product_state(
     pending_alert_new_price=None,
     pending_alert_prime=None
 ):
+    ensure_price_retention_columns()
+
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    # Os *_at guardam quando cada preço foi definido. Um preço repetido de uma
+    # rodada para outra mantém o horário original, para que o
+    # purge_expired_price_data() o apague em 24h (licença da Creators API).
+    cursor.execute("""
+        INSERT INTO user_product_state (
+            user_id,
+            product_id,
+            last_seen_price,
+            last_notified_price,
+            pending_alert_old_price,
+            pending_alert_new_price,
+            pending_alert_prime,
+            last_seen_at,
+            last_notified_at,
+            pending_alert_at
+        ) VALUES (
+            %(user_id)s, %(product_id)s, %(seen)s, %(notified)s,
+            %(pending_old)s, %(pending_new)s, %(pending_prime)s,
+            CASE WHEN %(seen)s::numeric IS NULL THEN NULL ELSE CURRENT_TIMESTAMP END,
+            CASE WHEN %(notified)s::numeric IS NULL THEN NULL ELSE CURRENT_TIMESTAMP END,
+            CASE WHEN %(pending_new)s::numeric IS NULL THEN NULL ELSE CURRENT_TIMESTAMP END
+        )
+        ON CONFLICT (user_id, product_id) DO UPDATE
+        SET
+            last_seen_at = CASE
+                WHEN EXCLUDED.last_seen_price IS NULL THEN NULL
+                WHEN user_product_state.last_seen_price IS NOT DISTINCT FROM EXCLUDED.last_seen_price
+                     AND user_product_state.last_seen_at IS NOT NULL
+                THEN user_product_state.last_seen_at
+                ELSE CURRENT_TIMESTAMP END,
+            last_notified_at = CASE
+                WHEN EXCLUDED.last_notified_price IS NULL THEN NULL
+                WHEN user_product_state.last_notified_price IS NOT DISTINCT FROM EXCLUDED.last_notified_price
+                     AND user_product_state.last_notified_at IS NOT NULL
+                THEN user_product_state.last_notified_at
+                ELSE CURRENT_TIMESTAMP END,
+            pending_alert_at = CASE
+                WHEN EXCLUDED.pending_alert_new_price IS NULL THEN NULL
+                WHEN user_product_state.pending_alert_new_price IS NOT DISTINCT FROM EXCLUDED.pending_alert_new_price
+                     AND user_product_state.pending_alert_old_price IS NOT DISTINCT FROM EXCLUDED.pending_alert_old_price
+                     AND user_product_state.pending_alert_at IS NOT NULL
+                THEN user_product_state.pending_alert_at
+                ELSE CURRENT_TIMESTAMP END,
+            last_seen_price = EXCLUDED.last_seen_price,
+            last_notified_price = EXCLUDED.last_notified_price,
+            pending_alert_old_price = EXCLUDED.pending_alert_old_price,
+            pending_alert_new_price = EXCLUDED.pending_alert_new_price,
+            pending_alert_prime = EXCLUDED.pending_alert_prime,
+            updated_at = CURRENT_TIMESTAMP
+    """, {
+        "user_id": user_id,
+        "product_id": product_id,
+        "seen": last_seen_price,
+        "notified": last_notified_price,
+        "pending_old": pending_alert_old_price,
+        "pending_new": pending_alert_new_price,
+        "pending_prime": pending_alert_prime,
+    })
+
+    conn.commit()
+    conn.close()
+
+
+def create_user_product_state_if_missing(user_id, product_id, last_seen_price=None, last_notified_price=None):
+    ensure_price_retention_columns()
+
     conn = get_connection()
     cursor = conn.cursor()
 
@@ -1526,50 +1769,20 @@ def upsert_user_product_state(
             product_id,
             last_seen_price,
             last_notified_price,
-            pending_alert_old_price,
-            pending_alert_new_price,
-            pending_alert_prime
-        ) VALUES (%s, %s, %s, %s, %s, %s, %s)
-        ON CONFLICT (user_id, product_id) DO UPDATE
-        SET
-            last_seen_price = EXCLUDED.last_seen_price,
-            last_notified_price = EXCLUDED.last_notified_price,
-            pending_alert_old_price = EXCLUDED.pending_alert_old_price,
-            pending_alert_new_price = EXCLUDED.pending_alert_new_price,
-            pending_alert_prime = EXCLUDED.pending_alert_prime,
-            updated_at = CURRENT_TIMESTAMP
-    """, (
-        user_id,
-        product_id,
-        last_seen_price,
-        last_notified_price,
-        pending_alert_old_price,
-        pending_alert_new_price,
-        pending_alert_prime
-    ))
-
-    conn.commit()
-    conn.close()
-
-
-def create_user_product_state_if_missing(user_id, product_id, last_seen_price=None, last_notified_price=None):
-    conn = get_connection()
-    cursor = conn.cursor()
-
-    cursor.execute("""
-        INSERT INTO user_product_state (
-            user_id,
-            product_id,
-            last_seen_price,
-            last_notified_price
-        ) VALUES (%s, %s, %s, %s)
+            last_seen_at,
+            last_notified_at
+        ) VALUES (
+            %(user_id)s, %(product_id)s, %(seen)s, %(notified)s,
+            CASE WHEN %(seen)s::numeric IS NULL THEN NULL ELSE CURRENT_TIMESTAMP END,
+            CASE WHEN %(notified)s::numeric IS NULL THEN NULL ELSE CURRENT_TIMESTAMP END
+        )
         ON CONFLICT (user_id, product_id) DO NOTHING
-    """, (
-        user_id,
-        product_id,
-        last_seen_price,
-        last_notified_price
-    ))
+    """, {
+        "user_id": user_id,
+        "product_id": product_id,
+        "seen": last_seen_price,
+        "notified": last_notified_price,
+    })
 
     conn.commit()
     conn.close()
@@ -1597,6 +1810,7 @@ def get_product_price_history(product_id, limit=500):
         SELECT public_price, prime_price
         FROM price_history
         WHERE product_id = %s
+          AND captured_at >= CURRENT_TIMESTAMP - make_interval(hours => 24)
         ORDER BY id DESC
         LIMIT %s
     """, (product_id, limit))
@@ -1641,80 +1855,6 @@ def get_product_current_best_price_info(product_id):
     if last_prices is None:
         return None, False
     return get_best_price_info(last_prices.public_price, last_prices.prime_price)
-
-
-def get_product_promotion_baseline_best_price(product_id, current_best_price):
-    if current_best_price is None:
-        return None
-
-    rows = get_product_price_history(product_id, limit=500)
-    if not rows:
-        return None
-
-    for public_price, prime_price in rows[1:]:
-        previous_price = get_best_price(public_price, prime_price)
-        if previous_price is None:
-            continue
-        # only consider a previous baseline if it is higher than the current price
-        # (i.e. the current price is an actual drop / promotion)
-        if previous_price > current_best_price:
-            return previous_price
-
-    return None
-
-
-def get_product_promotion_baseline(product_id):
-    rows = get_product_price_history(product_id, limit=720)
-    if not rows:
-        return None
-
-    current_best = get_best_price(rows[0][0], rows[0][1])
-    if current_best is None:
-        return None
-
-    for public_price, prime_price in rows[1:]:
-        previous_best = get_best_price(public_price, prime_price)
-        if previous_best is None:
-            continue
-        # only return a baseline when the previous best was higher than current
-        # meaning the current_best is a drop compared to that previous price
-        if previous_best > current_best:
-            return previous_best
-
-    return None
-
-
-def get_product_promotion_baseline_recent(product_id, days=7, limit=720):
-    conn = get_connection()
-    cursor = conn.cursor()
-
-    cursor.execute("""
-        SELECT public_price, prime_price
-        FROM price_history
-        WHERE product_id = %s
-          AND captured_at >= NOW() - make_interval(days => %s)
-        ORDER BY id DESC
-        LIMIT %s
-    """, (product_id, days, limit))
-
-    rows = cursor.fetchall()
-    conn.close()
-
-    if not rows:
-        return None
-
-    current_best = get_best_price(rows[0][0], rows[0][1])
-    if current_best is None:
-        return None
-
-    for public_price, prime_price in rows[1:]:
-        previous_best = get_best_price(public_price, prime_price)
-        if previous_best is None:
-            continue
-        if previous_best > current_best:
-            return previous_best
-
-    return None
 
 
 def initialize_user_product_state(telegram_id, product_id, last_seen_price=None, last_notified_price=None):
@@ -1949,6 +2089,7 @@ def get_latest_price(product_id):
         SELECT public_price, prime_price
         FROM price_history
         WHERE product_id = %s
+          AND captured_at >= CURRENT_TIMESTAMP - make_interval(hours => 24)
         ORDER BY id DESC
         LIMIT 1
     """, (product_id,))
@@ -1974,6 +2115,7 @@ def get_last_prices(product_id):
             prime_price
         FROM price_history
         WHERE product_id = %s
+          AND captured_at >= CURRENT_TIMESTAMP - make_interval(hours => 24)
         ORDER BY id DESC
         LIMIT 1
     """, (product_id,))
@@ -2002,9 +2144,11 @@ def get_last_valid_prices(product_id):
         SELECT
             (SELECT public_price FROM price_history
              WHERE product_id = %s AND public_price IS NOT NULL
+               AND captured_at >= CURRENT_TIMESTAMP - make_interval(hours => 24)
              ORDER BY id DESC LIMIT 1) AS public_price,
             (SELECT prime_price FROM price_history
              WHERE product_id = %s AND prime_price IS NOT NULL
+               AND captured_at >= CURRENT_TIMESTAMP - make_interval(hours => 24)
              ORDER BY id DESC LIMIT 1) AS prime_price
     """, (product_id, product_id))
 
@@ -2025,6 +2169,61 @@ def get_last_price(product_id):
     if last_prices is None:
         return None
     return last_prices.prime_price if last_prices.prime_price is not None else last_prices.public_price
+
+
+def get_current_price_info(product_id):
+    """Última consulta com preço nas últimas 24h, para exibir ao usuário.
+
+    Retorna (public_price, prime_price, captured_at_brasilia) ou None.
+    captured_at_brasilia é um datetime sem fuso, já no horário de Brasília.
+    """
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute("""
+        SELECT
+            public_price,
+            prime_price,
+            (captured_at AT TIME ZONE current_setting('TimeZone'))
+                AT TIME ZONE 'America/Sao_Paulo'
+        FROM price_history
+        WHERE product_id = %s
+          AND (public_price IS NOT NULL OR prime_price IS NOT NULL)
+          AND captured_at >= CURRENT_TIMESTAMP - make_interval(hours => 24)
+        ORDER BY id DESC
+        LIMIT 1
+    """, (product_id,))
+
+    row = cursor.fetchone()
+    conn.close()
+    return row
+
+
+def get_latest_capture_time(product_id):
+    """Horário da última consulta com preço (nas últimas 24h) do produto.
+
+    Retorna (captured_at, captured_at_brasilia) ou None. O primeiro vai para
+    notification_queue.price_captured_at; o segundo, para o texto do alerta.
+    """
+    conn = get_connection()
+    cursor = conn.cursor()
+
+    cursor.execute("""
+        SELECT
+            captured_at,
+            (captured_at AT TIME ZONE current_setting('TimeZone'))
+                AT TIME ZONE 'America/Sao_Paulo'
+        FROM price_history
+        WHERE product_id = %s
+          AND (public_price IS NOT NULL OR prime_price IS NOT NULL)
+          AND captured_at >= CURRENT_TIMESTAMP - make_interval(hours => 24)
+        ORDER BY id DESC
+        LIMIT 1
+    """, (product_id,))
+
+    row = cursor.fetchone()
+    conn.close()
+    return row
 
 
 def get_all_users():
@@ -2181,58 +2380,6 @@ def enqueue_notifications_bulk(
     return int(row[0]) if row else 0
 
 
-def get_products_lowest_prices(limit_products=200, start_date=None, end_date=None):
-    """Menor preço de cada produto com histórico no período.
-
-    Inclui produtos inativos (ex.: modelos substituídos) que tiveram preço no
-    período, para o resumo de campanha não perder as promoções deles.
-    Retorna (id, name, color, asin, lowest_price, active).
-    """
-    conn = get_connection()
-    cursor = conn.cursor()
-
-    cursor.execute(
-        """
-        SELECT
-            p.id,
-            p.name,
-            p.color,
-            p.asin,
-            MIN(best.best_price) AS lowest_price,
-            p.active
-        FROM products p
-        JOIN (
-            SELECT
-                product_id,
-                LEAST(
-                    COALESCE(public_price, 99999999),
-                    COALESCE(prime_price, 99999999)
-                ) AS best_price
-            FROM price_history
-                        WHERE (public_price IS NOT NULL OR prime_price IS NOT NULL)
-              AND (%s::DATE IS NULL OR captured_at >= %s::DATE)
-              AND (%s::DATE IS NULL OR captured_at < (%s::DATE + INTERVAL '1 day'))
-        ) AS best
-            ON best.product_id = p.id
-        GROUP BY p.id, p.name, p.color, p.asin, p.active, p.display_order
-        ORDER BY p.display_order ASC, p.active DESC, p.id ASC
-        LIMIT %s
-        """,
-        (
-            start_date,
-            start_date,
-            end_date,
-            end_date,
-            max(1, int(limit_products)),
-        ),
-    )
-
-    rows = cursor.fetchall()
-    conn.close()
-
-    return rows
-
-
 def get_report_stats():
     """Estatísticas do /relatorio. Quem bloqueou o bot não conta como ativo."""
     ensure_user_blocked_column()
@@ -2316,26 +2463,8 @@ def get_report_stats():
 
 
 def delete_old_prices(days=60):
-    conn = get_connection()
-    cursor = conn.cursor()
-
-    cursor.execute("""
-        DELETE FROM price_history
-        WHERE captured_at < NOW() - (%s * INTERVAL '1 day')
-    """, (days,))
-
-    cursor.execute("""
-        DELETE FROM notification_queue
-        WHERE created_at < NOW() - (%s * INTERVAL '1 day')
-    """, (days,))
-
-    cursor.execute("""
-        DELETE FROM alert_approvals
-        WHERE requested_at < NOW() - (%s * INTERVAL '1 day')
-    """, (days,))
-
-    conn.commit()
-    conn.close()
+    """Compatibilidade: a limpeza agora é purge_expired_price_data()."""
+    return purge_expired_price_data(other_days=days)
 
 
 # def main():
