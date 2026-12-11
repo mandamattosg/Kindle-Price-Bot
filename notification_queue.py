@@ -48,7 +48,7 @@ def build_price_alert_message(product_name, old_price, new_price, prime=False, c
         "🚨 KINDLE EM PROMOÇÃO AGORA!!\n\n"
         f"📖 {product_name}\n\n"
         f"💸 De: R$ {format_brl(old_price)}\n"
-        f"🔥 Por: R$ {format_brl(new_price)}{prime_tag}\n"
+        f"🔥 Por: R$ {format_brl(new_price)}{prime_tag}\n\n"
         f"{timestamp}\n"
         f"{PRICE_DISCLAIMER}"
     )
