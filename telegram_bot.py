@@ -59,7 +59,7 @@ from database import (
 )
 
 from alerts import build_affiliate_link
-from kindle_scraper import process_product, PriceResult
+from price_api import process_product, PriceResult
 from notification_queue import queue_price_alert
 from promotion_approval import dispatch_approved_promotion_alerts, is_promotion_approval_enabled
 
@@ -67,10 +67,23 @@ load_dotenv()
 
 TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
 
+# Bot para onde os usuários do bot antigo foram migrados. Só quando este
+# processo roda como ele é que o contato conta como "migrou" (users.migrated_at).
+NEW_BOT_USERNAME = "ereaderbymands_bot"
+
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO
 )
+
+
+def is_running_as_new_bot(update: Update) -> bool:
+    try:
+        username = update.get_bot().username
+    except Exception:
+        return False
+    return (username or "").lower() == NEW_BOT_USERNAME
+
 
 def ensure_user(update: Update):
     user = update.effective_user
@@ -84,7 +97,8 @@ def ensure_user(update: Update):
 
     save_user(
         telegram_id=user.id,
-        username=user.username
+        username=user.username,
+        mark_migrated=is_running_as_new_bot(update),
     )
 
 def is_admin_user(update: Update):
@@ -119,7 +133,7 @@ async def error_handler(update, context):
         return
 
     logging.error(
-        "❌ Erro no kindle bot",
+        "❌ Erro no bot",
         exc_info=error
     )
 
@@ -133,7 +147,7 @@ async def error_handler(update, context):
         )
 
         send_admin_alert(
-            "🚨 ERRO NO KINDLE BOT\n\n"
+            "🚨 ERRO NO BOT\n\n"
             f"{error_text[:3000]}"
         )
 
@@ -310,7 +324,26 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"Novo usuário: {user.id} (@{user.username})"
     )
 
-    await update.message.reply_text(get_welcome_message(update))
+    message = get_welcome_message(update)
+
+    # Quem veio do bot antigo já chega com os monitoramentos salvos.
+    try:
+        monitorings = len(get_user_products(user.id) or [])
+    except Exception:
+        logging.exception("Falha ao contar monitoramentos de %s", user.id)
+        monitorings = 0
+
+    if monitorings:
+        if monitorings == 1:
+            kept = "Seu monitoramento continua ativo"
+        else:
+            kept = f"Seus {monitorings} monitoramentos continuam ativos"
+        message += (
+            f"\n\n✅ {kept}: você já vai voltar a receber "
+            "os alertas. Use /status para ver."
+        )
+
+    await update.message.reply_text(message)
 
 
 # =========================
@@ -365,6 +398,20 @@ async def relatorio(update: Update, context: ContextTypes.DEFAULT_TYPE):
     blocked = stats["blocked_users"] or 0
     blocked_pct = (blocked / total * 100) if total else 0
 
+    # Só aparece depois do corte para o bot novo (old_bot_status preenchido).
+    migration = ""
+    if stats["migration_cohort"]:
+        migrated = stats["migrated_users"] or 0
+        not_migrated = stats["not_migrated_users"] or 0
+        old_active = migrated + not_migrated
+        migrated_pct = (migrated / old_active * 100) if old_active else 0
+        migration = (
+            "🔀 Migração do bot antigo\n"
+            f"• Migraram para o bot novo: {migrated} ({migrated_pct:.1f}%)\n"
+            f"• Ainda não migraram: {not_migrated}\n"
+            f"• Novos usuários desde o corte: {stats['new_since_cutover']}\n\n"
+        )
+
     # Texto simples (sem Markdown): nomes de produto podem ter caracteres
     # que quebram a formatação.
     msg = (
@@ -378,6 +425,7 @@ async def relatorio(update: Update, context: ContextTypes.DEFAULT_TYPE):
         f"• Bloquearam o bot: {blocked} ({blocked_pct:.1f}% do total)\n"
         f"• Bloqueados que tinham monitoramento: {stats['blocked_with_monitorings']}\n"
         f"• Bloqueios nos últimos 30 dias: {stats['blocked_users_30d']}\n\n"
+        f"{migration}"
         f"🏆 Produto mais monitorado: {top}\n\n"
         "ℹ️ Bloqueios são detectados quando o Telegram avisa o bot ou quando "
         "um envio falha; quem bloqueou não recebe mais mensagens nem conta "
@@ -401,7 +449,11 @@ async def track_bot_membership(update: Update, context: ContextTypes.DEFAULT_TYP
             set_user_blocked_by_telegram_id(telegram_id, blocked=True)
             logging.info("Usuário %s bloqueou o bot", telegram_id)
         elif new_status == "member":
-            set_user_blocked_by_telegram_id(telegram_id, blocked=False)
+            set_user_blocked_by_telegram_id(
+                telegram_id,
+                blocked=False,
+                mark_migrated=is_running_as_new_bot(update),
+            )
             logging.info("Usuário %s desbloqueou o bot", telegram_id)
     except Exception:
         logging.exception("Falha ao registrar bloqueio/desbloqueio de %s", telegram_id)

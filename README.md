@@ -1,10 +1,10 @@
 <p align="center">
-  <img src="assets/logo.png" alt="Kindle Bot" width="260">
+  <img src="assets/logo.png" alt="eReader Bot" width="260">
 </p>
 
-# Kindle Price Bot
+# eReader Price Bot
 
-Bot do Telegram que monitora o preço dos Kindles na Amazon Brasil e avisa os usuários quando o preço cai.
+Bot do Telegram que monitora o preço dos e-readers Kindle na Amazon Brasil e avisa os usuários quando o preço cai.
 
 ## Sobre esta versão
 

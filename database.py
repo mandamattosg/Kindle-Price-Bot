@@ -225,9 +225,27 @@ CREATE TABLE IF NOT EXISTS notification_queue (
         ALTER TABLE users
         ADD COLUMN IF NOT EXISTS blocked_at TIMESTAMP
     """)
+    _add_migration_columns(cursor)
 
     conn.commit()
     conn.close()
+
+
+def _add_migration_columns(cursor):
+    """Colunas da migração para o bot novo (@ereaderbymands_bot).
+
+    old_bot_status: situação no bot antigo no momento do corte
+                    ('active' ou 'blocked'); NULL = entrou depois do corte.
+    migrated_at:    primeira vez que a pessoa falou com o bot novo.
+    """
+    cursor.execute("""
+        ALTER TABLE users
+        ADD COLUMN IF NOT EXISTS old_bot_status TEXT
+    """)
+    cursor.execute("""
+        ALTER TABLE users
+        ADD COLUMN IF NOT EXISTS migrated_at TIMESTAMP
+    """)
 
 
 def get_user_by_telegram_id(telegram_id):
@@ -1804,23 +1822,43 @@ def save_price(product_id, price=None, public_price=None, prime_price=None):
     return save_prices(product_id, public_price=public_price, prime_price=prime_price)
 
 
-def save_user(telegram_id, username):
+def save_user(telegram_id, username, mark_migrated=False):
+    """Cadastra o usuário (ou o marca como desbloqueado).
+
+    mark_migrated=True quando quem chama é o bot novo: registra que a pessoa
+    já deu /start nele (users.migrated_at).
+    """
     ensure_user_blocked_column()
 
     conn = get_connection()
     cursor = conn.cursor()
 
     # Se a pessoa está falando com o bot, ela não o bloqueia (mais).
-    cursor.execute("""
-        INSERT INTO users (
-            telegram_id,
-            username
-        )
-        VALUES (%s, %s)
-        ON CONFLICT (telegram_id) DO UPDATE
-        SET blocked_at = NULL
-        WHERE users.blocked_at IS NOT NULL
-    """, (str(telegram_id), username))
+    if mark_migrated:
+        cursor.execute("""
+            INSERT INTO users (
+                telegram_id,
+                username,
+                migrated_at
+            )
+            VALUES (%s, %s, CURRENT_TIMESTAMP)
+            ON CONFLICT (telegram_id) DO UPDATE
+            SET blocked_at = NULL,
+                migrated_at = COALESCE(users.migrated_at, CURRENT_TIMESTAMP)
+            WHERE users.blocked_at IS NOT NULL
+               OR users.migrated_at IS NULL
+        """, (str(telegram_id), username))
+    else:
+        cursor.execute("""
+            INSERT INTO users (
+                telegram_id,
+                username
+            )
+            VALUES (%s, %s)
+            ON CONFLICT (telegram_id) DO UPDATE
+            SET blocked_at = NULL
+            WHERE users.blocked_at IS NOT NULL
+        """, (str(telegram_id), username))
 
     conn.commit()
     conn.close()
@@ -1845,6 +1883,7 @@ def ensure_user_blocked_column():
         ALTER TABLE users
         ADD COLUMN IF NOT EXISTS blocked_at TIMESTAMP
     """)
+    _add_migration_columns(cursor)
     conn.commit()
     conn.close()
     _user_blocked_column_ready = True
@@ -1876,7 +1915,7 @@ def mark_user_blocked(user_id):
     conn.close()
 
 
-def set_user_blocked_by_telegram_id(telegram_id, blocked):
+def set_user_blocked_by_telegram_id(telegram_id, blocked, mark_migrated=False):
     """Atualiza o bloqueio a partir do aviso do Telegram (my_chat_member)."""
     user = get_user_by_telegram_id(telegram_id)
     if not user:
@@ -1889,7 +1928,15 @@ def set_user_blocked_by_telegram_id(telegram_id, blocked):
     ensure_user_blocked_column()
     conn = get_connection()
     cursor = conn.cursor()
-    cursor.execute("UPDATE users SET blocked_at = NULL WHERE id = %s", (user[0],))
+    if mark_migrated:
+        cursor.execute("""
+            UPDATE users
+            SET blocked_at = NULL,
+                migrated_at = COALESCE(migrated_at, CURRENT_TIMESTAMP)
+            WHERE id = %s
+        """, (user[0],))
+    else:
+        cursor.execute("UPDATE users SET blocked_at = NULL WHERE id = %s", (user[0],))
     conn.commit()
     conn.close()
 
@@ -2215,15 +2262,32 @@ def get_report_stats():
             (SELECT COUNT(*) FROM monitoring m
                JOIN users u ON u.id = m.user_id
               WHERE u.blocked_at IS NULL) AS users_monitoring,
-            (SELECT COUNT(*) FROM users WHERE blocked_at IS NOT NULL) AS blocked_users,
+            -- Bloqueio de verdade: quem veio do bot antigo e ainda não migrou
+            -- também tem blocked_at (o bot novo não alcança essa pessoa),
+            -- mas é contado em "Ainda não migraram", não aqui.
+            (SELECT COUNT(*) FROM users
+              WHERE blocked_at IS NOT NULL
+                AND (old_bot_status IS NULL OR migrated_at IS NOT NULL)) AS blocked_users,
             (SELECT COUNT(*) FROM monitoring m
                JOIN users u ON u.id = m.user_id
-              WHERE u.blocked_at IS NOT NULL) AS blocked_with_monitorings,
+              WHERE u.blocked_at IS NOT NULL
+                AND (u.old_bot_status IS NULL OR u.migrated_at IS NOT NULL)) AS blocked_with_monitorings,
             (SELECT COUNT(*) FROM users
-              WHERE blocked_at >= CURRENT_TIMESTAMP - INTERVAL '30 days') AS blocked_30d,
+              WHERE blocked_at >= CURRENT_TIMESTAMP - INTERVAL '30 days'
+                AND (old_bot_status IS NULL OR migrated_at IS NOT NULL)) AS blocked_30d,
             (SELECT name FROM top) AS top_product,
             (SELECT color FROM top) AS top_product_color,
-            (SELECT total FROM top) AS top_product_count
+            (SELECT total FROM top) AS top_product_count,
+            (SELECT COUNT(*) FROM users
+              WHERE old_bot_status IS NOT NULL) AS migration_cohort,
+            (SELECT COUNT(*) FROM users
+              WHERE old_bot_status = 'active' AND migrated_at IS NOT NULL) AS migrated,
+            (SELECT COUNT(*) FROM users
+              WHERE old_bot_status = 'active' AND migrated_at IS NULL) AS not_migrated,
+            (SELECT COUNT(*) FROM users
+              WHERE old_bot_status IS NULL
+                AND EXISTS (SELECT 1 FROM users WHERE old_bot_status IS NOT NULL)
+            ) AS new_since_cutover
     """)
 
     row = cursor.fetchone()
@@ -2243,6 +2307,11 @@ def get_report_stats():
         "top_product": row[7],
         "top_product_color": row[8],
         "top_product_count": row[9],
+        # Migração para o bot novo; migration_cohort = 0 antes do corte.
+        "migration_cohort": row[10],
+        "migrated_users": row[11],
+        "not_migrated_users": row[12],
+        "new_since_cutover": row[13],
     }
 
 

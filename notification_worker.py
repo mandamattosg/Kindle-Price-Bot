@@ -98,7 +98,13 @@ def _send_queue_item(item):
         return "retry", retry_after
 
     body = (response.text or "").lower()
-    if response.status_code == 403 and "bot was blocked by the user" in body:
+    # "can't initiate conversation": a pessoa nunca deu /start neste bot
+    # (ex.: usuário do bot antigo que ainda não migrou). Tratado como
+    # bloqueio: volta a receber sozinho quando der /start.
+    if response.status_code == 403 and (
+        "bot was blocked by the user" in body
+        or "bot can't initiate conversation with a user" in body
+    ):
         return "blocked", None
 
     return "error", f"HTTP {response.status_code}: {response.text[:500]}"
