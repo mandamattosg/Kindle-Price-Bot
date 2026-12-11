@@ -214,9 +214,27 @@ def _send_cycle_summary(cycle_started_at, stats, total_items):
 def run_worker_forever():
     create_tables()
 
+    # Num deploy, o worker novo sobe antes do antigo desligar. Espera a trava
+    # ser liberada em vez de sair na hora (senão o serviço fica sem worker).
+    lock_wait_seconds = float(os.getenv("NOTIFICATION_WORKER_LOCK_WAIT_SECONDS", "180"))
+    waited = 0.0
     lock_conn = acquire_notification_worker_lock()
+    while lock_conn is None and waited < lock_wait_seconds:
+        if waited == 0:
+            logging.info("Outro notification worker ativo; aguardando ele encerrar...")
+        time.sleep(5)
+        waited += 5
+        lock_conn = acquire_notification_worker_lock()
+
     if lock_conn is None:
-        logging.warning("Outro notification worker ja esta ativo. Encerrando este processo.")
+        logging.warning(
+            "Outro notification worker continua ativo após %.0fs. Encerrando este processo.",
+            waited,
+        )
+        send_admin_alert(
+            "⚠️ Notification worker não iniciou: outro worker segurou a trava "
+            f"por mais de {waited:.0f}s. Confira o serviço Alertas de oferta."
+        )
         return
 
     batch_size = int(os.getenv("NOTIFICATION_WORKER_BATCH_SIZE", "15"))
