@@ -75,6 +75,8 @@ logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
     level=logging.INFO
 )
+# O httpx registra cada chamada com a URL inteira, que contém o token do bot.
+logging.getLogger("httpx").setLevel(logging.WARNING)
 
 
 def is_running_as_new_bot(update: Update) -> bool:
